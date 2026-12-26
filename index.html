@@ -275,7 +275,9 @@
     // =====================================================================
     // 1. CONFIG & SETTINGS (ประมวลผลภายในเบราว์เซอร์ทั้งหมด ไม่ใช้ API ภายนอก)
     // =====================================================================
-    const APP_VERSION = '4.2';
+    const APP_VERSION = '4.3';
+    // ลิงก์ /exec ของ Apps Script ที่เก็บสถิติ ใช้เมื่อวางไฟล์นี้บนเซิร์ฟเวอร์อื่น (เว้นว่าง = ปิดสถิติบนเซิร์ฟเวอร์อื่น)
+    const STATS_API_URL = 'https://script.google.com/macros/s/AKfycbygqwP5kW0hHCZWRLRsb-bhEAreGeeZigTSRh1uae-g3Sq-pLTAz5wY_X5_k6nzY0c/exec';
     const SETTINGS_KEY = 'qinsight.settings.v2';
     const MAX_CORPUS_CHARS = 300000;
     const DEFAULT_SETTINGS = { granularity: 'medium', maxThemes: 6, analyticsOptOut: false, openalexKey: '' };
@@ -1763,6 +1765,24 @@
         .withFailureHandler(err => reject(new Error(err?.message || String(err))))[fn](...args);
     });
 
+    // สถิติใช้ได้ 2 ช่องทาง: ภายใน Apps Script ผ่าน google.script.run หรือจากเซิร์ฟเวอร์อื่นผ่าน HTTP (doPost)
+    const STATS_READY = GAS_AVAILABLE || /^https:\/\/script\.google\.com\/.+\/exec$/.test(STATS_API_URL);
+    const IS_LOCAL = !/^https?:$/.test(location.protocol) || /^(localhost|127\.|\[::1\])/.test(location.hostname) || /\.(localhost|test)$/.test(location.hostname);
+    const STATS_SEND = GAS_AVAILABLE || (STATS_READY && !IS_LOCAL);   // ไม่นับการเปิดทดสอบในเครื่อง
+    async function statsCall(fn, ...args) {
+      if (GAS_AVAILABLE) return gas(fn, ...args);
+      if (!STATS_READY) throw new Error('ยังไม่ได้ตั้งลิงก์เก็บสถิติ (STATS_API_URL)');
+      const tracking = fn.startsWith('apiTrack');
+      let j;
+      try {
+        // text/plain เลี่ยง CORS preflight ซึ่ง Apps Script ไม่รองรับ
+        const res = await fetch(STATS_API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn, args }), credentials: 'omit', keepalive: tracking, ...(tracking || !AbortSignal.timeout ? {} : { signal: AbortSignal.timeout(45000) }) });
+        j = await res.json();
+      } catch { throw new Error('เชื่อมต่อระบบเก็บสถิติไม่ได้ ตรวจว่า Apps Script เผยแพร่ Code.gs เวอร์ชัน 4.3 ขึ้นไป และตั้ง Who has access เป็น Anyone'); }
+      if (!j?.ok) throw new Error(j?.error || 'ระบบเก็บสถิติไม่ตอบกลับ');
+      return j.result;
+    }
+
     const CLIENT_KEY_STORAGE = 'qinsight.workspaceKey';
     let _memoryKey = null;
     function randomKey() {
@@ -1918,7 +1938,7 @@
       const pages = new Set();
       let pageViews = 0, analyses = 0, saves = 0, started = false, lastSig = '';
 
-      const enabled = () => GAS_AVAILABLE && !state.settings.analyticsOptOut && navigator.doNotTrack !== '1' && window.doNotTrack !== '1';
+      const enabled = () => STATS_SEND && !state.settings.analyticsOptOut && navigator.doNotTrack !== '1' && window.doNotTrack !== '1';
       const tick = () => { const now = Date.now(); if (visible) activeMs += now - lastTs; lastTs = now; };
       const isGoogleHost = url => { try { return /(^|\.)google(usercontent)?\.com$/.test(new URL(url).hostname); } catch { return true; } };
 
@@ -1933,20 +1953,21 @@
         tick();
         return { sessionId, visitorId, durationSec: Math.round(activeMs / 1000), pageViews, pages: [...pages].join(','), analyses, saves, ...extra };
       };
-      const send = p => { if (enabled()) google.script.run.withFailureHandler(() => {}).withSuccessHandler(() => {}).apiTrack(p); };
+      const send = p => { if (enabled()) statsCall('apiTrack', p).catch(() => {}); };
 
       async function start() {
         if (started || !enabled()) return;
         started = true;
         // พารามิเตอร์ของลิงก์ เช่น ?utm_source=facebook&utm_medium=social&utm_campaign=workshop
-        const params = await new Promise(res => {
+        const params = !GAS_AVAILABLE ? Object.fromEntries(new URLSearchParams(location.search)) : await new Promise(res => {
           setTimeout(() => res({}), 1500);
           try { google.script.url.getLocation(loc => res(loc?.parameter || {})); } catch { res({}); }
         });
         // ถ้าแอปถูกฝังในเว็บไซต์อื่น (เช่น Google Sites/เว็บคณะ) ใช้ origin ของเว็บนั้นเป็นที่มา
         const ancestors = location.ancestorOrigins ? [...location.ancestorOrigins] : [];
         const embed = ancestors.find(o => !isGoogleHost(o)) || '';
-        const referrer = embed || (document.referrer && !isGoogleHost(document.referrer) ? document.referrer : '');
+        const outside = document.referrer && !(GAS_AVAILABLE ? isGoogleHost(document.referrer) : document.referrer.startsWith(location.origin));
+        const referrer = embed || (outside ? document.referrer : '');
         let refHost = '';
         try { refHost = referrer ? new URL(referrer).hostname : ''; } catch { refHost = ''; }
         send(payload({
@@ -1956,6 +1977,7 @@
           campaign: String(params.utm_campaign || '').slice(0, 120),
           referrer: referrer.slice(0, 200),
           landingPage: state.currentPage,
+          site: GAS_AVAILABLE ? 'Apps Script' : location.hostname.slice(0, 80),
           ...client(),
         }));
         setInterval(() => { if (visible) flush(); }, 60000);
@@ -1979,8 +2001,8 @@
         /** นับการดาวน์โหลด (รูปแบบไฟล์ + หน้าที่กด) แบบไม่ระบุตัวตน */
         download(format, context) {
           if (!enabled()) return;
-          google.script.run.withFailureHandler(() => {}).withSuccessHandler(() => { if (state.pubStats) state.pubStats.stale = true; })
-            .apiTrackDownload({ visitorId, sessionId, format: String(format || '').toLowerCase(), context: String(context || state.currentPage || '').slice(0, 40) });
+          statsCall('apiTrackDownload', { visitorId, sessionId, format: String(format || '').toLowerCase(), context: String(context || state.currentPage || '').slice(0, 40) })
+            .then(() => { if (state.pubStats) state.pubStats.stale = true; }).catch(() => {});
         },
       };
     })();
@@ -3065,6 +3087,8 @@
             <dl class="mt-3 divide-y divide-slate-100 rounded-lg border border-slate-200">
               ${[
                 ['ขึ้น “ระบบยังไม่พร้อมใช้งาน”', 'ผู้ดูแลต้องรัน setup() ใน Apps Script ก่อน'],
+                ['อัปเดตแล้วแต่ Apps Script ยังแสดงเวอร์ชันเดิม', 'รันฟังก์ชัน checkVersion() ใน Apps Script แล้วอ่านผลใน Execution log ระบบบอกได้ว่ายังไม่ได้บันทึกไฟล์ หรือยังไม่ได้ Deploy เป็น New version ในลิงก์เดิม'],
+                ['วางระบบบนเซิร์ฟเวอร์อื่นแล้วต้องการสถิติ', 'อัปโหลด index.html ขึ้นเซิร์ฟเวอร์ แล้วตรวจว่าค่า STATS_API_URL ส่วนต้นของสคริปต์เป็นลิงก์ /exec ของ Apps Script ที่เผยแพร่แบบ Execute as: Me และ Who has access: Anyone ผู้เข้าชมทุกเซิร์ฟเวอร์จะรวมใน Google Sheet เดียวกัน การเปิดจากเครื่องตนเองดูสถิติได้แต่ไม่ถูกนับ'],
                 ['OpenAlex ขึ้น 503/โควตาเต็ม', 'OpenAlex งดการค้นของผู้ไม่มีคีย์เมื่อระบบหนาแน่น ระบบจะค้นผ่าน Crossref ให้แทนโดยอัตโนมัติ (ผลอาจไม่ครบเท่าเดิม) วิธีแก้ถาวรคือให้ผู้ดูแลใส่ OPENALEX_KEY หรือใส่คีย์ส่วนตัวที่เมนูตั้งค่า หรือเปลี่ยนไปใช้ ThaiJO'],
                 ['ThaiJO ค้นช้า', 'ครั้งแรกระบบโหลดรายชื่อวารสาร TCI (เก็บไว้ใช้ซ้ำ) และเว้นระยะคำขอตามข้อกำหนดของเว็บไซต์ ครั้งต่อไปจะเร็วขึ้น'],
                 ['ไม่มีปุ่ม “เรียบเรียงด้วย AI”', 'ต้องเปิดผ่านเว็บแอปและผู้ดูแลตั้งค่า AI_API_KEY แล้ว ถ้าขึ้นว่าโควตาเต็มให้รอชั่วโมงถัดไป'],
@@ -10397,7 +10421,7 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
       if (!u.adminKey) { u.error = 'กรุณากรอกรหัสผู้ดูแล'; appRender(); return; }
       u.loading = true; u.error = ''; appRender();
       try {
-        u.data = await gas('apiGetAnalytics', u.adminKey, u.days);
+        u.data = await statsCall('apiGetAnalytics', u.adminKey, u.days);
         try { sessionStorage.setItem('qinsight.adminKey', u.adminKey); } catch { /* ignore */ }
       } catch (e) {
         u.error = e.message; u.data = null;
@@ -10509,10 +10533,10 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
       const P = state.pubStats;
       range = range || P.range;
       P.range = range;
-      if (!GAS_AVAILABLE || P.loading) return;
+      if (!STATS_READY || P.loading) return;
       if (P.data[range] && !force && !P.stale) return;
       P.loading = true; P.error = '';
-      gas('apiGetPublicStats', range)
+      statsCall('apiGetPublicStats', range)
         .then(d => { P.data[range] = d; P.stale = false; })
         .catch(e => { P.error = e.message; })
         .finally(() => { P.loading = false; appRender(); if (state.isGuideOpen) renderOverlays(); });
@@ -10528,8 +10552,8 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
 
     function publicStatsCardHTML(slot) {
       const P = state.pubStats; const range = P.range;
-      if (!GAS_AVAILABLE) {
-        return `<section class="card p-5"><p class="eyebrow">สถิติการใช้งานระบบ · Usage Statistics</p><p class="mt-2 text-sm text-slate-500">สถิติผู้เข้าชมและการดาวน์โหลดจะแสดงเมื่อเปิดระบบผ่านเว็บแอป (Google Apps Script)</p></section>`;
+      if (!STATS_READY) {
+        return `<section class="card p-5"><p class="eyebrow">สถิติการใช้งานระบบ · Usage Statistics</p><p class="mt-2 text-sm text-slate-500">ยังไม่ได้ตั้งลิงก์เก็บสถิติ (STATS_API_URL)</p></section>`;
       }
       const d = P.data[range];
       if (!d && !P.loading && !P.error) setTimeout(() => loadPubStats(range), 0);
@@ -10538,7 +10562,7 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
         if (slot === 'page') afterRenderHooks.push(hook); else setTimeout(hook, 0);
       }
       const t = d?.totals || { visitors: 0, docx: 0, pdf: 0, other: 0 };
-      const tile = (n, label, sub = '') => `<div class="rounded-xl border border-slate-200 px-4 py-3"><p class="text-2xl font-semibold tabular-nums text-slate-900">${Number(n).toLocaleString()}</p><p class="text-xs text-slate-500">${label}</p>${sub ? `<p class="text-[11px] text-slate-400">${sub}</p>` : ''}</div>`;
+      const tile = (n, label, sub = '') => `<div class="rounded-xl border border-slate-200 px-4 py-3"><p class="text-2xl font-semibold tabular-nums text-slate-900">${d ? Number(n).toLocaleString() : '–'}</p><p class="text-xs text-slate-500">${label}</p>${sub ? `<p class="text-[11px] text-slate-400">${sub}</p>` : ''}</div>`;
       const since = d?.since ? new Date(`${d.since}T00:00:00`).toLocaleDateString('th-TH', { dateStyle: 'medium' }) : '';
       return `
         <section class="card p-5" aria-labelledby="pubstats-${slot}-title">
@@ -10619,14 +10643,42 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
       });
     }
 
+    // สถานะการเชื่อมต่อและเวอร์ชันของหน้าเว็บ/ระบบหลังบ้าน
+    const statsLink = { state: '', info: null, error: '' };
+    window.checkStatsLink = () => {
+      if (statsLink.state === 'loading') return;
+      statsLink.state = 'loading'; statsLink.error = '';
+      statsCall('apiVersion').then(v => { statsLink.info = v; statsLink.state = 'ok'; })
+        .catch(e => { statsLink.info = null; statsLink.state = 'error'; statsLink.error = /is not a function/.test(e.message) ? 'Code.gs ที่เผยแพร่ยังเป็นรุ่นก่อน 4.3' : e.message; })
+        .finally(() => { if (state.currentPage === 'usage') appRender(); });
+    };
+    function statsLinkHTML() {
+      const S = statsLink, v = S.info;
+      if (!S.state) setTimeout(checkStatsLink, 0);
+      const old = v && (v.backend !== APP_VERSION || v.page !== APP_VERSION), bad = S.state === 'error';
+      const row = (k, x) => `<div class="flex justify-between gap-4 py-1.5"><dt class="text-slate-600">${k}</dt><dd class="text-right font-medium text-slate-900">${x}</dd></div>`;
+      return `<section class="card p-5" aria-labelledby="stats-link-title">
+          <div class="flex items-center justify-between gap-3"><h2 id="stats-link-title" class="card-title">การเชื่อมต่อและเวอร์ชัน</h2><button type="button" class="btn btn-secondary btn-sm" onclick="checkStatsLink()" ${S.state === 'loading' ? 'disabled' : ''}>${ic('refresh', 'w-3.5 h-3.5')}ตรวจอีกครั้ง</button></div>
+          <dl class="mt-3 divide-y divide-slate-100 text-sm">
+            ${row('เปิดระบบผ่าน', GAS_AVAILABLE ? 'Google Apps Script' : IS_LOCAL ? 'เครื่องนี้ (ไม่นับสถิติ)' : `เซิร์ฟเวอร์ ${esc(location.hostname)}`)}
+            ${row('ระบบเก็บสถิติ', bad ? 'เชื่อมต่อไม่ได้' : v ? 'เชื่อมต่อแล้ว' : 'กำลังตรวจ…')}
+            ${row('หน้าเว็บที่เปิดอยู่', APP_VERSION)}
+            ${v ? row('Apps Script ที่เผยแพร่', `Index ${esc(v.page)} · Code ${esc(v.backend)}`) : ''}
+          </dl>
+          ${bad ? `<div class="alert alert-warning mt-3">${ic('alertTriangle', 'w-4 h-4 mt-0.5')}<span>${esc(S.error)}</span></div>` : ''}
+          ${old ? `<div class="alert alert-warning mt-3">${ic('alertTriangle', 'w-4 h-4 mt-0.5')}<span>เวอร์ชันไม่ตรงกัน ผู้ดูแลควรวาง Index.html และ Code.gs ชุดเดียวกัน แล้ว Deploy → Manage deployments → แก้ไข → New version (รัน checkVersion() ใน Apps Script เพื่อดูว่าติดขั้นตอนใด)</span></div>` : ''}
+        </section>`;
+    }
+
     function renderUsagePage() {
       const u = state.usage; const d = u.data;
-      if (!GAS_AVAILABLE) {
-        return pageHeader('usage') + emptyState('activity', 'สถิติการใช้งานทำงานเมื่อเปิดผ่านเว็บแอป Apps Script',
-          'ข้อมูลการเข้าชมจากผู้ใช้ทุกคนจะถูกรวบรวมในแผ่นงาน “Sessions” ของ Google Sheet เมื่อเปิดระบบผ่านลิงก์ /exec ของ Apps Script — ไฟล์ที่เปิดจากเครื่องโดยตรงจะไม่ส่งสถิติใด ๆ');
+      if (!STATS_READY) {
+        return pageHeader('usage') + emptyState('activity', 'ยังไม่ได้ตั้งลิงก์เก็บสถิติ',
+          'ใส่ลิงก์ /exec ของ Apps Script ในค่า STATS_API_URL ส่วนต้นของสคริปต์ใน index.html');
       }
       if (!d) {
         return `${pageHeader('usage')}
+          <div class="mx-auto mb-6 max-w-3xl">${statsLinkHTML()}</div>
           <div class="mx-auto mb-6 max-w-3xl">${publicStatsCardHTML('page')}</div>
           <div class="card mx-auto max-w-md">
             <div class="card-header"><div><h2 class="card-title">เข้าสู่หน้าสถิติสำหรับผู้ดูแล</h2><p class="card-subtitle">รหัสผู้ดูแลดูได้โดยรันฟังก์ชัน showAdminKey() ใน Apps Script</p></div></div>
@@ -10653,6 +10705,7 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
       return `
         ${pageHeader('usage', actions)}
         <div class="space-y-6">
+          ${statsLinkHTML()}
           ${publicStatsCardHTML('page')}
           <p class="text-xs text-slate-500">ข้อมูล ${d.days} วันล่าสุด · ประมวลผลเมื่อ ${esc(d.generatedAt)} · ระยะเวลาใช้งานนับเฉพาะช่วงที่หน้าจอแสดงอยู่ (Engaged Time)</p>
           <div class="grid grid-cols-2 gap-4 md:grid-cols-4">
@@ -10689,7 +10742,8 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
             </section>
           </div>
 
-          <div class="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
+          <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
+            ${d.sites?.length ? `<section class="card"><div class="card-header"><h2 class="card-title">เซิร์ฟเวอร์ที่ผู้ใช้เปิดระบบ</h2></div><div class="card-body">${barList(d.sites)}</div></section>` : ''}
             <section class="card"><div class="card-header"><h2 class="card-title">ระยะเวลาการใช้งาน</h2></div><div class="card-body">${barList(d.durationBuckets)}</div></section>
             <section class="card"><div class="card-header"><h2 class="card-title">หน้าที่มีการเปิดใช้</h2><span class="text-xs text-slate-400">ร้อยละของการใช้งาน</span></div><div class="card-body">${barList(d.pages.map(p => ({ ...p, key: PAGE_LABEL(p.key) })), { format: v => pct(v, t.sessions), max: t.sessions })}</div></section>
             <section class="card"><div class="card-header"><h2 class="card-title">เบราว์เซอร์และระบบปฏิบัติการ</h2></div><div class="card-body space-y-5">${barList(d.browsers)}<div class="border-t border-slate-100 pt-4">${barList(d.os)}</div></div></section>
@@ -10705,7 +10759,7 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
           <section class="card">
             <div class="card-header"><div><h2 class="card-title flex items-center gap-2">${ic('link', 'w-4 h-4')}สร้างลิงก์ติดตามที่มา (UTM)</h2><p class="card-subtitle">แชร์ลิงก์นี้ในแต่ละช่องทาง เพื่อแยกสถิติว่าผู้ใช้มาจากที่ใด</p></div></div>
             <div class="card-body grid grid-cols-1 gap-3 md:grid-cols-4">
-              <label class="md:col-span-4 text-xs text-slate-600">ลิงก์เว็บแอป<input id="utm-base" class="input mt-1 font-mono text-xs" value="${esc(d.webAppUrl || '')}" oninput="buildUtmLink()"></label>
+              <label class="md:col-span-4 text-xs text-slate-600">ลิงก์เว็บแอป<input id="utm-base" class="input mt-1 font-mono text-xs" value="${esc(GAS_AVAILABLE || IS_LOCAL ? d.webAppUrl || '' : location.origin + location.pathname)}" oninput="buildUtmLink()"></label>
               <label class="text-xs text-slate-600">แหล่งที่มา (source)<input id="utm-source" class="input mt-1" placeholder="facebook, line, email" oninput="buildUtmLink()"></label>
               <label class="text-xs text-slate-600">ช่องทาง (medium)<input id="utm-medium" class="input mt-1" placeholder="social, qr, workshop" oninput="buildUtmLink()"></label>
               <label class="text-xs text-slate-600 md:col-span-2">แคมเปญ (campaign)<input id="utm-campaign" class="input mt-1" placeholder="อบรมครู-2026" oninput="buildUtmLink()"></label>
@@ -11717,7 +11771,7 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
                   <input id="set-openalex" type="password" autocomplete="off" value="${esc(s.openalexKey || '')}" placeholder="สำหรับหน้า “สืบค้นงานวิจัย”" class="input mt-1.5 font-mono">
                   <p class="mt-1.5 text-xs text-slate-500">ขอฟรีได้ที่ <a href="${OA_KEY_URL}" target="_blank" rel="noopener" class="text-indigo-600 underline">openalex.org/settings/api-key ↗</a> ค้นได้ประมาณ 1,000 ครั้งต่อวัน (ไม่มีคีย์ประมาณ 100 ครั้ง และอาจถูกงดชั่วคราว) · เก็บไว้ในเบราว์เซอร์นี้เท่านั้น และส่งไปยัง OpenAlex เท่านั้น</p>
                 </div>
-                ${GAS_AVAILABLE ? `
+                ${STATS_SEND ? `
                 <label class="flex cursor-pointer items-start justify-between gap-4 border-t border-slate-200 pt-5">
                   <span><span class="block text-sm font-medium text-slate-700">ส่งสถิติการใช้งานแบบไม่ระบุตัวตน</span><span class="block text-xs text-slate-500">ช่วยผู้พัฒนาปรับปรุงระบบ: ระยะเวลาใช้งาน หน้าที่เปิด ชนิดอุปกรณ์ และที่มา — ไม่รวมข้อมูลวิจัยหรือข้อมูลส่วนบุคคล${navigator.doNotTrack === '1' ? ' (ปิดอยู่เพราะเบราว์เซอร์ตั้งค่า Do Not Track)' : ''}</span></span>
                   <input id="set-analytics" type="checkbox" class="sr-only" ${s.analyticsOptOut ? '' : 'checked'}>
