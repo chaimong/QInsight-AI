@@ -3320,6 +3320,83 @@
       const D = getDerived(), sp = D.speakers.slice(0, 10), order = themeRanking(D).order.slice(0, 5);
       return { title: 'ธีมที่ผู้ให้ข้อมูลแต่ละคนกล่าวถึง', note: [r.themes.length > 5 ? `5 จาก ${r.themes.length} ธีม` : '', D.speakers.length > 10 ? `10 จาก ${D.speakers.length} คน` : ''].filter(Boolean).join(' · '), labels: sp.map(s => D.speakerIds.get(s)), series: order.map((i, k) => ({ name: `${D.themeIds.get(r.themes[i].theme)} ${r.themes[i].theme}`, values: sp.map(s => D.matrix[i].get(s) || 0), color: HOME_T[k] })).reverse() };
     }
+    /** จำนวนผลงานรายปี (หน้าสืบค้น): นับทุกปีต่อเนื่องรวมปีที่ไม่มีผลงาน แยกตาม Quartile หรือกลุ่ม TCI เมื่อมีข้อมูล */
+    function litYearData() {
+      const all = state.literature?.papers || [], P = all.filter(p => p.year); if (!P.length) return null;
+      const first = d3.min(P, p => p.year), last = d3.max(P, p => p.year), span = last - first + 1, step = span <= 60 ? 1 : span <= 200 ? 5 : 10;
+      const start = Math.floor(first / step) * step, bins = d3.range(start, last + 1, step), at = p => Math.floor((p.year - start) / step);
+      const cnt = f => { const v = bins.map(() => 0); P.forEach(p => { if (f(p)) v[at(p)]++; }); return v; };
+      const byQ = P.some(p => p.rank?.q), byT = !byQ && P.some(p => p.tier), col = ['Q1', 'Q2', 'Q3', 'Q4'].map(q => JR_CLS[q][0]);
+      const groups = byQ ? [1, 2, 3, 4].map(q => ({ name: `Q${q}`, values: cnt(p => p.rank?.q === q), color: col[q - 1] })) : byT ? [1, 2, 3].map(t => ({ name: `TCI กลุ่ม ${t}`, values: cnt(p => p.tier === t), color: col[t - 1] })) : [];
+      const rest = { name: groups.length ? 'ไม่พบอันดับ' : 'ผลงาน', values: cnt(p => (byQ ? !p.rank?.q : byT ? !p.tier : true)), color: groups.length ? '#94a3b8' : '#2563eb' };
+      const total = bins.map((_, i) => d3.sum([...groups, rest], s => s.values[i])), peak = d3.max(total), now = new Date().getFullYear();
+      return {
+        first, last, step, total, peak, labels: bins.map(b => (step === 1 ? String(b) : `${b}–${b + step - 1}`)), axis: bins.map(String), by: byQ ? 'Quartile (SJR)' : byT ? 'กลุ่ม TCI' : '',
+        series: [...groups, rest].filter(s => s.values.some(Boolean)), peakAt: bins.map((b, i) => (total[i] === peak ? i : -1)).filter(i => i >= 0),
+        recent: P.filter(p => p.year > last - 5).length, n: P.length, noYear: all.length - P.length, partial: last >= now ? now : 0,
+      };
+    }
+    /** แท่งซ้อนสามมิติ ความสูงรวม = จำนวนผลงานทั้งหมดของปีนั้น */
+    function s3Stack({ series, labels, total, tips, title, every, legend }) {
+      const n = labels.length, y = d3.scaleLinear([0, Math.max(1, d3.max(total))], [0, 1]).nice(4), top = y.domain()[1];
+      return {
+        title, cam: { yaw: -0.24, pitch: 0.24 }, limits: LIM, legend, pad: { l: 30, r: 14, t: 16, b: 24 },
+        build: (t, S) => {
+          const H = Math.max(n * 0.12, (n * (S.h - S.pad.t - S.pad.b) * 0.8) / Math.max(120, S.w - 50)), d = Math.max(0.8, Math.min(n / 12, 2.4)), Y = v => (v / top) * H, z = -d;
+          const out = [floorPoly(0, n, -2 * d, 0, S), wallPoly(0, n, 0, H, -2 * d, S)];
+          y.ticks(4).filter(Number.isInteger).forEach(v => { out.push({ k: 'line', pts: [[0, Y(v), 0], [0, Y(v), -2 * d], [n, Y(v), -2 * d]], color: S.grid, order: -2 }, { k: 'label', x: 0, y: Y(v), z: 0, dx: -8, align: 'right', text: String(v), px: 10.5, color: S.mute, halo: false }); });
+          labels.forEach((l, i) => {
+            if (i % every === 0) out.push({ k: 'label', x: i + 0.5, y: 0, z: 0, dy: 12, text: l, px: 10.5, color: S.mute, halo: false, avoid: true });
+            if (!total[i]) return;
+            const g = grow(t, i, n); let a = 0;
+            series.forEach(s => { const v = s.values[i]; if (!v) return; out.push({ k: 'box', id: `y${i}`, x: i + 0.5, y: Y(a) * g, z, w: 0.7, h: Y(v) * g, d, color: s.color, at: [i + 0.5, 0, z], tip: tips(i) }); a += v; });
+            out.push({ k: 'label', x: i + 0.5, y: Y(a) * g, z, dy: -9, text: String(a), px: 11, w: 600, alpha: g, avoid: true, prio: a * 100 + i / n });
+          });
+          return out;
+        },
+      };
+    }
+    function drawLitYears() {
+      const key = 'lit-years', host = document.getElementById(key), d = host && litYearData(); if (!d) return;
+      const W = Math.max(240, host.clientWidth), H = host.clientHeight || 320, n = d.labels.length, every = Math.max(1, Math.ceil((n * 46) / (W - 44))), title = 'จำนวนผลงานรายปี';
+      const tips = i => `<p class="font-medium text-slate-900">${d.step === 1 ? 'ปี' : 'ช่วงปี'} ${d.labels[i]} · ${d.total[i]} เรื่อง</p>${d.series.length > 1 ? d.series.filter(s => s.values[i]).map(s => `<p class="mt-0.5 flex items-center gap-1.5 text-slate-600"><span class="h-2 w-2 rounded-sm" style="background:${s.color}"></span>${s.name}: ${s.values[i]}</p>`).join('') : ''}`;
+      const legend = d.series.length > 1 ? d.series.map(s => ({ name: `${s.name} (${d3.sum(s.values)})`, color: s.color })) : null;
+      chartReady(key, host); host.innerHTML = '';
+      if (is3D(key)) { mount3D(key, host, s3Stack({ title, labels: d.axis, total: d.total, series: d.series, tips, every, legend })); return; }
+      let lx = 0, ly = 0; const lg = (legend || []).map(s => { const w = [...s.name.replace(/[\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]/g, '')].length * 6.6 + 30; if (lx + w > W - 16 && lx) { lx = 0; ly += 18; } const p = { ...s, x: lx, y: ly }; lx += w; return p; });
+      const m = { l: 32, r: 8, t: 20 + (legend ? ly + 22 : 0), b: 26 }, y = d3.scaleLinear([0, Math.max(1, d.peak)], [H - m.b, m.t]).nice(4), bw = (W - m.l - m.r) / n, bar = Math.min(40, bw * 0.72), ink = '#64748b';
+      host.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${title} ปี ${d.first}–${d.last} รวม ${d.n} เรื่อง" font-family="${esc(NET_FONT)}" font-size="11"><g data-main>
+        ${lg.map(s => `<rect x="${s.x + 8}" y="${s.y + 4}" width="10" height="10" rx="2" fill="${s.color}"/><text x="${s.x + 23}" y="${s.y + 13}" fill="${ink}">${s.name}</text>`).join('')}
+        ${y.ticks(4).filter(Number.isInteger).map(v => `<line x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}" stroke="#94a3b8" stroke-opacity="${v ? 0.25 : 0.8}"/><text x="${m.l - 7}" y="${y(v) + 4}" text-anchor="end" fill="${ink}">${v}</text>`).join('')}
+        ${d.labels.map((l, i) => { let a = 0; const cx = m.l + (i + 0.5) * bw; return `<g data-i="${i}">${d.series.map(s => { const v = s.values[i]; if (!v) return ''; const y1 = y(a + v), h = y(a) - y1, gap = a ? 1.5 : 0; a += v; return `<rect x="${cx - bar / 2}" y="${y1}" width="${bar}" height="${Math.max(1, h - gap)}" rx="${Math.min(2, bar / 4)}" fill="${s.color}"/>`; }).join('')}${a && (bw >= 13 || (d.peakAt.length < 4 && a === d.peak)) ? `<text x="${cx}" y="${y(a) - 5}" text-anchor="middle" font-weight="600" fill="${ink}">${a}</text>` : ''}${i % every ? '' : `<text x="${cx}" y="${H - 8}" text-anchor="middle" fill="${ink}">${d.axis[i]}</text>`}</g>`; }).join('')}</g></svg>
+        <div data-tip class="pointer-events-none absolute z-10 hidden max-w-[14rem] rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 shadow-lg"></div>`;
+      const svg = host.querySelector('svg'), tip = host.querySelector('[data-tip]'), gs = [...svg.querySelectorAll('g[data-i]')];
+      const leave = () => { tip.classList.add('hidden'); gs.forEach(g => { g.style.opacity = ''; }); };
+      svg.addEventListener('pointermove', e => {   // ชี้ที่ใดก็ได้ในคอลัมน์ของปีนั้น
+        const r = host.getBoundingClientRect(), x = e.clientX - r.left, i = Math.floor((x - m.l) / bw);
+        if (i < 0 || i >= n) { leave(); return; }
+        tip.innerHTML = tips(i); tip.classList.remove('hidden'); gs.forEach((g, k) => { g.style.opacity = k === i ? '' : 0.45; });
+        tip.style.left = `${Math.max(4, Math.min(x + 14, W - tip.offsetWidth - 4))}px`; tip.style.top = `${Math.max(4, Math.min(e.clientY - r.top + 14, H - tip.offsetHeight - 4))}px`;
+      });
+      svg.addEventListener('pointerleave', leave);
+    }
+    let _lyT = 0; window.addEventListener('resize', () => { clearTimeout(_lyT); _lyT = setTimeout(() => { if (document.getElementById('lit-years') && !is3D('lit-years')) drawLitYears(); }, 150); });
+    function litYearsHTML() {
+      const d = litYearData();
+      if (!d) return '<section class="card"><div class="card-header"><h2 class="card-title">จำนวนผลงานรายปี</h2></div><div class="card-body"><p class="text-sm text-slate-500">ไม่มีข้อมูลปีที่ตีพิมพ์</p></div></section>';
+      const peak = d.peakAt.length > 3 ? `${d.peakAt.length} ${d.step === 1 ? 'ปี' : 'ช่วง'}` : d.peakAt.map(i => d.labels[i]).join(', ');
+      const notes = [d.step > 1 ? `รวมเป็นช่วงละ ${d.step} ปี` : '', d.partial ? `ปี ${d.partial} อาจยังไม่ครบทั้งปี` : '', d.noYear ? `ไม่ระบุปี ${d.noYear} เรื่อง (ไม่นับในกราฟ)` : '', 'นับเฉพาะผลสืบค้นชุดนี้'].filter(Boolean);
+      return `<section class="card flex flex-col">
+          <div class="card-header flex-wrap gap-2"><div class="min-w-0"><h2 class="card-title">จำนวนผลงานรายปี</h2><p class="card-subtitle">${d.first}–${d.last}${d.by ? ` · แยกตาม ${d.by}` : ''}</p></div>
+            <div class="flex items-center gap-1">${chartCtl('lit-years')}<button type="button" class="icon-btn" onclick="chartPNG('lit-years','publications-per-year.png')" aria-label="ดาวน์โหลด PNG: จำนวนผลงานรายปี" title="ดาวน์โหลด PNG">${ic('camera', 'w-4 h-4')}</button></div></div>
+          <div class="card-body flex flex-1 flex-col">
+            <p class="text-xs text-slate-600">สูงสุด <b class="font-semibold text-slate-900">${d.peak} เรื่อง</b> (${peak}) · 5 ปีล่าสุด <b class="font-semibold text-slate-900">${d.recent} เรื่อง</b> (${Math.round((d.recent / d.n) * 100)}%)</p>
+            <div id="lit-years" class="relative mt-3 h-[300px] w-full overflow-hidden sm:h-[340px]"></div>
+            <p class="mt-2 text-[11px] text-slate-500">${notes.join(' · ')}</p>
+            <details class="mt-1 text-xs text-slate-600"><summary class="cursor-pointer font-medium">ดูเป็นตาราง</summary><div class="thin-scroll mt-2 max-h-56 overflow-auto"><table class="w-full text-left tabular-nums"><thead><tr class="border-b border-slate-200"><th class="py-1 pr-3 font-medium">ปี</th>${d.series.length > 1 ? d.series.map(s => `<th class="py-1 pr-3 text-right font-medium">${s.name}</th>`).join('') : ''}<th class="py-1 text-right font-medium">รวม</th></tr></thead><tbody>${d.labels.map((l, i) => (d.total[i] ? `<tr class="border-b border-slate-100"><td class="py-1 pr-3">${l}</td>${d.series.length > 1 ? d.series.map(s => `<td class="py-1 pr-3 text-right">${s.values[i] || '–'}</td>`).join('') : ''}<td class="py-1 text-right font-medium">${d.total[i]}</td></tr>` : '')).join('')}</tbody></table></div></details>
+          </div>
+        </section>`;
+    }
     const HOME_CHART = { 'home-lit': homeLitData, 'home-qual': homeQualData };
     function drawHomeChart(key) {
       const host = document.getElementById(key); if (!host) return;
@@ -4197,7 +4274,7 @@
     const chartAllCtl = () => `<div data-chartall class="flex flex-wrap items-center gap-2">${chartAllCtlInner()}</div>`;
 
     const CHART_DRAW = {
-      'home-lit': () => drawHomeChart('home-lit'), 'home-qual': () => drawHomeChart('home-qual'),
+      'home-lit': () => drawHomeChart('home-lit'), 'home-qual': () => drawHomeChart('home-qual'), 'lit-years': () => drawLitYears(),
       cloud: () => createWordCloud(), net: () => drawCodeNetworkGraph(), hier: () => { refreshHierChrome(); drawHierarchicalMapGraph(); }, lit: () => { document.querySelectorAll('[data-size-word]').forEach(e => { e.textContent = sizeWord(e.dataset.sizeWord); }); drawLitGraph(); }, refine: () => drawRefineSankey(),
       'u-daily': () => drawUsageCharts('daily'), 'u-dev': () => drawUsageCharts('dev'), 'u-hours': () => drawUsageCharts('hours'),
       'pub-page': () => drawPubStats('page'), 'pub-guide': () => drawPubStats('guide'),
@@ -10211,7 +10288,7 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
       const L = state.literature; const f = L.filters;
       const has = L.papers.length > 0;
       const D = has ? litDerived() : null;
-      if (has) afterRenderHooks.push(() => { drawLitGraph(); renderLitDetail(); jrRun(); });
+      if (has) afterRenderHooks.push(() => { drawLitGraph(); renderLitDetail(); drawLitYears(); jrRun(); });
       const myKey = (state.settings.openalexKey || '').trim(), keyBad = !!myKey && (oaWrongKind(myKey) || oaKeyBad === myKey), keyOn = !!myKey && !keyBad;
       const isTJ = f.source === 'thaijo';
       const refsAvail = L.source === 'openalex';
@@ -10221,7 +10298,6 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
       const visible = has ? L.papers.filter(p => (L.clusterFilter == null || D.clusterOf.get(p.id) === L.clusterFilter) && jrMatch(p, L.rankFilter)) : [];
       if (L.rankSort) visible.sort((a, b) => (L.rankSort === 'rank' ? (jrScore(b) || 0) - (jrScore(a) || 0) : 0) || (b.rank?.sjr || 0) - (a.rank?.sjr || 0));
       const selCount = L.selected.length;
-      const maxYear = has && D.years.length ? Math.max(...D.years.map(y => y[1])) : 1;
 
       return `
         ${pageHeader('literature', has ? `
@@ -10350,13 +10426,7 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
           </section>
 
           <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            <section class="card">
-              <div class="card-header"><h2 class="card-title">จำนวนผลงานรายปี</h2></div>
-              <div class="card-body">
-                ${D.years.length ? `<div class="flex h-36 items-end gap-1">${D.years.map(([y, c]) => `<div class="flex flex-1 flex-col items-center justify-end gap-1" title="${y}: ${c} เรื่อง"><span class="text-[10px] text-slate-500">${c}</span><div class="w-full rounded-t bg-indigo-500/80" style="height:${(c / maxYear) * 100}%"></div></div>`).join('')}</div>
-                <div class="mt-1 flex justify-between text-[10px] text-slate-400"><span>${D.years[0][0]}</span><span>${D.years[D.years.length - 1][0]}</span></div>` : '<p class="text-sm text-slate-400">ไม่มีข้อมูลปี</p>'}
-              </div>
-            </section>
+            ${litYearsHTML()}
             <section class="card">
               <div class="card-header"><h2 class="card-title">แหล่งตีพิมพ์และผู้แต่งหลัก</h2></div>
               <div class="card-body grid grid-cols-1 gap-5 sm:grid-cols-2">
