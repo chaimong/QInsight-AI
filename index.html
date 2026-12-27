@@ -275,8 +275,8 @@
     // =====================================================================
     // 1. CONFIG & SETTINGS (ประมวลผลภายในเบราว์เซอร์ทั้งหมด ไม่ใช้ API ภายนอก)
     // =====================================================================
-    const APP_VERSION = '4.3';
-    // ลิงก์ /exec ของ Apps Script ที่เก็บสถิติ ใช้เมื่อวางไฟล์นี้บนเซิร์ฟเวอร์อื่น (เว้นว่าง = ปิดสถิติบนเซิร์ฟเวอร์อื่น)
+    const APP_VERSION = '4.4';
+    // ลิงก์ /exec ของ Apps Script ใช้บันทึกโปรเจกต์ สถิติ และ AI เมื่อวางไฟล์นี้บนเซิร์ฟเวอร์อื่น (เว้นว่าง = โหมดออฟไลน์)
     const STATS_API_URL = 'https://script.google.com/macros/s/AKfycbygqwP5kW0hHCZWRLRsb-bhEAreGeeZigTSRh1uae-g3Sq-pLTAz5wY_X5_k6nzY0c/exec';
     const SETTINGS_KEY = 'qinsight.settings.v2';
     const MAX_CORPUS_CHARS = 300000;
@@ -313,8 +313,8 @@
       infoMessage: '',
       isGuideOpen: false,
       isSettingsOpen: false,
-      // Google Sheet (Apps Script) — ใช้เมื่อเปิดผ่านเว็บแอป Apps Script เท่านั้น
-      cloud: { info: null, error: '', projectId: null, projectName: '', savedAt: null, projects: null, dialog: null, busy: false },
+      // Google Sheet (Apps Script) — ใช้ได้ทั้งใน Apps Script และจากเซิร์ฟเวอร์อื่นผ่าน HTTP
+      cloud: { info: null, error: '', listError: '', projectId: null, projectName: '', savedAt: null, projects: null, dialog: null, busy: false },
       settings: loadSettings(),
       wcSource: 'ai',
     };
@@ -1640,7 +1640,7 @@
 
     // เรียบเรียงบทสังเคราะห์ด้วย AI ของหน่วยงาน (ผ่าน Apps Script — คีย์อยู่ฝั่งเซิร์ฟเวอร์เท่านั้น)
     window.refineInsightAI = async () => {
-      if (!state.aiInsightText || !GAS_AVAILABLE) return;
+      if (!state.aiInsightText || !HAS_SERVER) return;
       if (!confirm('ส่งร่างบทสังเคราะห์ (ปกปิดอีเมล/เบอร์โทร/เลขบัตร/ชื่อบุคคลแล้ว) ไปยังบริการ AI ของหน่วยงานเพื่อเรียบเรียงภาษา?\nผลลัพธ์ต้องตรวจสอบกับรหัสหลักฐานก่อนเผยแพร่')) return;
       state.isInsightLoading = true; appRender();
       try {
@@ -1653,7 +1653,7 @@
       state.isInsightLoading = false; appRender();
     };
     window.revertInsightLocal = () => { if (state.aiInsightLocal) { state.aiInsightText = state.aiInsightLocal; state.aiInsightLocal = null; appRender(); } };
-    setTimeout(() => { if (GAS_AVAILABLE) gas('apiAIStatus').then(s => { state.aiGateway = s; appRender(); }).catch(() => {}); }, 0);
+    setTimeout(() => { if (HAS_SERVER) gas('apiAIStatus').then(s => { state.aiGateway = s; appRender(); }).catch(() => {}); }, 0);
 
     window.runXAIAudit = async () => {
       if (!state.analysisResult) return;
@@ -1755,31 +1755,35 @@
 
     // =====================================================================
     // 8b. GOOGLE APPS SCRIPT BRIDGE — บันทึก/เปิดโปรเจกต์ใน Google Sheet + Drive
-    //     ทำงานเฉพาะเมื่อเปิดผ่านเว็บแอป Apps Script (มี google.script.run)
+    //     ใน Apps Script ใช้ google.script.run · บนเซิร์ฟเวอร์อื่น (เช่น Vercel) ใช้ HTTP ไปที่ doPost ของ Code.gs
     // =====================================================================
     const GAS_AVAILABLE = typeof google !== 'undefined' && !!google.script && !!google.script.run;
-    const gas = (fn, ...args) => new Promise((resolve, reject) => {
-      if (!GAS_AVAILABLE) { reject(new Error('ไม่ได้เชื่อมต่อ Google Apps Script')); return; }
+    const HAS_SERVER = GAS_AVAILABLE || /^https:\/\/script\.google\.com\/.+\/exec$/.test(STATS_API_URL);
+    const gas = (fn, ...args) => !GAS_AVAILABLE ? httpCall(fn, args) : new Promise((resolve, reject) => {
       google.script.run
         .withSuccessHandler(resolve)
         .withFailureHandler(err => reject(new Error(err?.message || String(err))))[fn](...args);
     });
 
-    // สถิติใช้ได้ 2 ช่องทาง: ภายใน Apps Script ผ่าน google.script.run หรือจากเซิร์ฟเวอร์อื่นผ่าน HTTP (doPost)
-    const STATS_READY = GAS_AVAILABLE || /^https:\/\/script\.google\.com\/.+\/exec$/.test(STATS_API_URL);
+    const STATS_READY = HAS_SERVER;
     const IS_LOCAL = !/^https?:$/.test(location.protocol) || /^(localhost|127\.|\[::1\])/.test(location.hostname) || /\.(localhost|test)$/.test(location.hostname);
     const STATS_SEND = GAS_AVAILABLE || (STATS_READY && !IS_LOCAL);   // ไม่นับการเปิดทดสอบในเครื่อง
-    async function statsCall(fn, ...args) {
-      if (GAS_AVAILABLE) return gas(fn, ...args);
-      if (!STATS_READY) throw new Error('ยังไม่ได้ตั้งลิงก์เก็บสถิติ (STATS_API_URL)');
+    const statsCall = gas;
+    const SLOW_CALLS = ['apiSaveProject', 'apiLoadProject', 'apiAIChat'];   // Apps Script ทำงานได้นานสุด 6 นาที
+    async function httpCall(fn, args) {
+      if (!HAS_SERVER) throw new Error('ยังไม่ได้ตั้งลิงก์ Apps Script (STATS_API_URL)');
+      if (navigator.onLine === false) throw new Error('ไม่มีการเชื่อมต่ออินเทอร์เน็ต');
       const tracking = fn.startsWith('apiTrack');
       let j;
       try {
         // text/plain เลี่ยง CORS preflight ซึ่ง Apps Script ไม่รองรับ
-        const res = await fetch(STATS_API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn, args }), credentials: 'omit', keepalive: tracking, ...(tracking || !AbortSignal.timeout ? {} : { signal: AbortSignal.timeout(45000) }) });
+        const res = await fetch(STATS_API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn, args }), credentials: 'omit', keepalive: tracking, ...(tracking || !AbortSignal.timeout ? {} : { signal: AbortSignal.timeout(SLOW_CALLS.includes(fn) ? 330000 : 45000) }) });
         j = await res.json();
-      } catch { throw new Error('เชื่อมต่อระบบเก็บสถิติไม่ได้ ตรวจว่า Apps Script เผยแพร่ Code.gs เวอร์ชัน 4.3 ขึ้นไป และตั้ง Who has access เป็น Anyone'); }
-      if (!j?.ok) throw new Error(j?.error || 'ระบบเก็บสถิติไม่ตอบกลับ');
+      } catch (e) {
+        throw new Error(e?.name === 'TimeoutError' ? 'เซิร์ฟเวอร์ใช้เวลานานเกินไป กรุณาลองใหม่'
+          : `เชื่อมต่อ Google Apps Script ไม่ได้ ตรวจอินเทอร์เน็ต หรือให้ผู้ดูแลตรวจว่าเผยแพร่ Code.gs เวอร์ชัน ${APP_VERSION} และตั้ง Who has access เป็น Anyone`);
+      }
+      if (!j?.ok) throw new Error(j?.error === 'ไม่รองรับคำสั่งนี้' ? `Code.gs ที่เผยแพร่ยังเป็นรุ่นเก่า ผู้ดูแลต้องวาง Code.gs เวอร์ชัน ${APP_VERSION} แล้ว Deploy เป็น New version` : j?.error || 'เซิร์ฟเวอร์ไม่ตอบกลับ');
       return j.result;
     }
 
@@ -1826,10 +1830,17 @@
 
     function cloudDialog(dialog) { state.cloud.dialog = dialog; renderOverlays(); }
     window.closeCloudDialog = () => cloudDialog(null);
+    /** ใช้คลาวด์ได้หรือไม่ ถ้าไม่ได้จะเชื่อมต่อใหม่เบื้องหลัง ระหว่างนั้นใช้ไฟล์ .json แทน */
+    function cloudReady() {
+      if (!HAS_SERVER) return false;
+      if (navigator.onLine !== false && !state.cloud.error) return true;
+      refreshCloudInfo();
+      return false;
+    }
 
     window.saveProjectAction = () => {
       if (!hasProjectData()) { setError('ยังไม่มีข้อมูลให้บันทึก — สืบค้นงานวิจัย หรือนำเข้าและวิเคราะห์ข้อมูลก่อน'); return; }
-      if (!GAS_AVAILABLE) { exportProject(); return; }
+      if (!cloudReady()) { exportProject(); showToast('ยังเชื่อมต่อ Google Sheet ไม่ได้ จึงบันทึกเป็นไฟล์ .json ในเครื่องแทน'); return; }
       cloudDialog('save');
     };
 
@@ -1851,19 +1862,19 @@
         showToast(`บันทึก “${res.name}” ลง Google Sheet แล้ว (${res.projectId})`);
       } catch (e) {
         state.cloud.busy = false; renderOverlays();
-        setError('บันทึกไม่สำเร็จ: ' + e.message);
+        setError('บันทึกไม่สำเร็จ: ' + e.message + ' · ข้อมูลยังอยู่ในหน้านี้ กด “ดาวน์โหลด .json” เพื่อเก็บสำเนาไว้ก่อนได้');
       }
     };
 
     window.openProjectAction = async () => {
-      if (!GAS_AVAILABLE) { document.getElementById('local-open-input')?.click(); return; }
-      state.cloud.projects = null;
+      if (!cloudReady()) { document.getElementById('local-open-input')?.click(); return; }
+      state.cloud.projects = null; state.cloud.listError = '';
       cloudDialog('open');
       try {
         state.cloud.projects = await gas('apiListProjects', getWorkspaceKey());
       } catch (e) {
         state.cloud.projects = [];
-        setError('โหลดรายการโปรเจกต์ไม่สำเร็จ: ' + e.message);
+        state.cloud.listError = e.message;
       }
       if (state.cloud.dialog === 'open') renderOverlays();
     };
@@ -1877,7 +1888,7 @@
         importProjectText(res.content);
         state.cloud.projectId = res.projectId;
         state.cloud.projectName = res.name;
-        renderSidebar();
+        renderHeader(); renderSidebar();
       } catch (e) {
         state.cloud.busy = false; renderOverlays();
         setError('เปิดโปรเจกต์ไม่สำเร็จ: ' + e.message);
@@ -1915,11 +1926,18 @@
     };
 
     function refreshCloudInfo() {
-      if (!GAS_AVAILABLE) return;
-      gas('apiGetInfo', getWorkspaceKey())
+      if (!HAS_SERVER) return Promise.resolve();
+      return gas('apiGetInfo', getWorkspaceKey())
         .then(info => { state.cloud.info = info; state.cloud.error = ''; renderHeader(); })
         .catch(e => { state.cloud.error = e.message; renderHeader(); });
     }
+    window.reconnectCloud = async () => {
+      state.cloud.info = null; state.cloud.error = ''; renderHeader();
+      await refreshCloudInfo();
+      if (state.cloud.error) setError(state.cloud.error); else showToast('เชื่อมต่อ Google Sheet แล้ว');
+    };
+    window.addEventListener('online', () => refreshCloudInfo());
+    window.addEventListener('offline', () => { if (HAS_SERVER) { state.cloud.error = 'ไม่มีการเชื่อมต่ออินเทอร์เน็ต'; renderHeader(); } });
 
     // =====================================================================
     // 8c. USAGE ANALYTICS — สถิติการใช้งานแบบไม่ระบุตัวตน (ส่งไป Google Sheet ผ่าน Apps Script)
@@ -2510,7 +2528,7 @@
           { id: 'G', name: 'Google Sheet\n/ Drive', color: 'green' },
         ],
         nodes: [
-          { id: 'c1', lane: 'R', col: 0, type: 'start', label: 'เปิดเว็บแอป\nผ่านลิงก์ /exec', page: '—', detail: 'ป้ายสถานะมุมขวาบนแสดง “Google Sheet” เมื่อเชื่อมต่อสำเร็จ' },
+          { id: 'c1', lane: 'R', col: 0, type: 'start', label: 'เปิดเว็บแอป\nVercel หรือ /exec', page: '—', detail: 'ป้ายสถานะมุมขวาบนแสดง “ออนไลน์ · Google Sheet” เมื่อเชื่อมต่อสำเร็จ' },
           { id: 'c2', lane: 'B', col: 1, type: 'auto', label: 'สร้าง Workspace Key\nเก็บในเบราว์เซอร์', page: 'ตั้งค่า', detail: 'รหัสสุ่ม 64 ตัวอักษร ใช้ระบุโปรเจกต์ของผู้ใช้ (ไม่ต้องล็อกอิน)' },
           { id: 'c3', lane: 'R', col: 2, type: 'task', label: 'วิเคราะห์ข้อมูล\nตรวจสอบผล', page: 'ทุกหน้า', detail: 'การวิเคราะห์ทั้งหมดทำในเบราว์เซอร์ ไม่ส่งข้อมูลออกภายนอก' },
           { id: 'c4', lane: 'R', col: 3, type: 'task', label: 'กด “บันทึก”\nตั้งชื่อโปรเจกต์', page: 'ปุ่ม “บันทึก”', detail: 'บันทึกซ้ำจะอัปเดตรายการเดิม หรือเลือก “บันทึกเป็นโปรเจกต์ใหม่”' },
@@ -2928,7 +2946,7 @@
                 ['ใช้ได้โดยไม่ต้องมี API', 'การตัดคำ ลงรหัส จัดหมวดหมู่ วิเคราะห์เครือข่าย และสังเคราะห์รายงาน คำนวณในเบราว์เซอร์ทั้งหมด ผลลัพธ์ทำซ้ำได้'],
                 ['ทบทวนวรรณกรรมอย่างเป็นระบบ', 'สืบค้น OpenAlex (นานาชาติ) และ ThaiJO (วารสาร TCI กลุ่ม 1–2) พร้อม PRISMA 2020 Flow Diagram และ Checklist 27 ข้อ ดัชนีความน่าเชื่อถือ (%) แผนภาพเครือข่าย 4 แบบ และรายงาน 6 ภารกิจ (PDF/Word)'],
                 ['ตรวจสอบความน่าเชื่อถือได้', 'Grounding Rate, Cohen’s κ, Krippendorff’s α, CVI และ ARI สำหรับรายงานในบทที่ 3–4 ของงานวิจัย'],
-                ['บันทึกบน Google Sheet', 'เมื่อเปิดผ่านเว็บแอป Apps Script บันทึก/เปิดโปรเจกต์ได้ทุกเครื่องด้วย Workspace Key'],
+                ['บันทึกบน Google Sheet', 'บันทึก/เปิดโปรเจกต์ได้ทุกเครื่องด้วย Workspace Key ทั้งจากเว็บเซิร์ฟเวอร์และ Apps Script เมื่ออินเทอร์เน็ตขัดข้องจะบันทึกเป็นไฟล์ .json แทน'],
               ].map(([t, d]) => `<div class="rounded-lg bg-slate-50 p-3"><p class="font-medium text-slate-900">${t}</p><p class="mt-0.5 text-xs">${d}</p></div>`).join('')}
             </div>
           </section>
@@ -2936,8 +2954,8 @@
           <section>
             ${H('g-02', '02', 'เริ่มต้นใช้งาน')}
             <ol class="mt-3 space-y-4">
-              ${step(1, 'เปิดระบบ', `เปิดผ่านลิงก์เว็บแอป (Google Apps Script) ด้วยเบราว์เซอร์ Chrome, Edge, Safari หรือ Firefox รุ่นปัจจุบัน หากขึ้นข้อความ “ระบบยังไม่พร้อมใช้งาน” แสดงว่าผู้ดูแลยังไม่ได้รัน ${B('setup()')} (ดูหัวข้อ 10) — หรือเปิดไฟล์ index.html โดยตรงก็วิเคราะห์ได้ แต่จะบันทึกบนคลาวด์ไม่ได้`)}
-              ${step(2, 'Workspace Key', `ระบบสร้างรหัสพื้นที่ทำงานให้อัตโนมัติและเก็บไว้ในเบราว์เซอร์ โปรเจกต์ที่บันทึกจะผูกกับรหัสนี้ ${B('ควรคัดลอกเก็บไว้')} (เมนูคลาวด์ที่แถบด้านบน) เพื่อนำไปเปิดโปรเจกต์บนเครื่องอื่นหรือเมื่อล้างข้อมูลเบราว์เซอร์`)}
+              ${step(1, 'เปิดระบบ', `เปิดผ่านลิงก์เว็บไซต์หรือลิงก์ Google Apps Script ด้วยเบราว์เซอร์ Chrome, Edge, Safari หรือ Firefox รุ่นปัจจุบัน หากขึ้นข้อความ “ระบบยังไม่พร้อมใช้งาน” แสดงว่าผู้ดูแลยังไม่ได้รัน ${B('setup()')} (ดูหัวข้อ 10) ป้ายมุมขวาบนบอกสถานะ: สีเขียว = บันทึกลง Google Sheet ได้ สีแดง = ออฟไลน์ (วิเคราะห์ได้และบันทึกเป็นไฟล์ .json กดป้ายเพื่อเชื่อมต่อใหม่)`)}
+              ${step(2, 'Workspace Key', `ระบบสร้างรหัสพื้นที่ทำงานให้อัตโนมัติและเก็บไว้ในเบราว์เซอร์ โปรเจกต์ที่บันทึกจะผูกกับรหัสนี้ ${B('ควรคัดลอกเก็บไว้')} (ปุ่มตั้งค่าที่แถบด้านบน) เพื่อนำไปเปิดโปรเจกต์บนเครื่องอื่นหรือเมื่อล้างข้อมูลเบราว์เซอร์`)}
               ${step(3, 'ตั้งค่าการวิเคราะห์', `ปุ่มฟันเฟือง: ${B('ความละเอียดของรหัส')} (ละเอียด = รหัสมากและเฉพาะเจาะจง), ${B('จำนวนธีมสูงสุด')}, OpenAlex API Key (ถ้ามี) และการปิดสถิติการใช้งาน`)}
               ${step(4, 'ธีมและการแสดงผล', 'เลือกโหมดสว่าง/มืด/ตามระบบ และสีหลักได้หลายแบบ ค่าที่เลือกจำไว้ในเบราว์เซอร์')}
             </ol>
@@ -3077,8 +3095,8 @@
                 </ul>
               </li>
               <li>คีย์ทั้งหมดเก็บฝั่งเซิร์ฟเวอร์ ไม่ถูกส่งไปยังหน้าเว็บ หากคีย์รั่วไหลให้ออกคีย์ใหม่แล้วแทนที่ค่าเดิม</li>
-              <li>ไฟล์ <code class="chip">Index.html</code> ใน Apps Script ต้องเป็นสำเนาเดียวกับ <code class="chip">index.html</code> ทุกครั้งที่ปรับปรุง แล้ว Deploy เป็น New version</li>
-              <li>ทดสอบในเครื่องก่อนเผยแพร่: รัน <code class="chip">tools/serve.ps1</code> ใน PowerShell แล้วเปิด <code class="chip">http://localhost:8765/index.html</code> (ฟังก์ชันที่ต้องใช้ Apps Script เช่น บันทึกคลาวด์ จะไม่ทำงาน)</li>
+              <li>เมื่อปรับปรุงหน้าเว็บ ให้อัปโหลด <code class="chip">index.html</code> ขึ้นเซิร์ฟเวอร์ที่ตั้งไว้ใน <code class="chip">PAGE_URL</code> ลิงก์ /exec จะใช้ตามภายในประมาณ 5 นาที · เมื่อปรับปรุง <code class="chip">Code.gs</code> ให้วางแล้ว Deploy เป็น New version</li>
+              <li>ทดสอบในเครื่องก่อนเผยแพร่: รัน <code class="chip">tools/serve.ps1</code> ใน PowerShell แล้วเปิด <code class="chip">http://localhost:8765/index.html</code> (การบันทึกจะลง Google Sheet จริง แต่ไม่นับสถิติผู้เข้าชม)</li>
             </ol>
           </section>
 
@@ -3094,7 +3112,7 @@
                 ['ไม่มีปุ่ม “เรียบเรียงด้วย AI”', 'ต้องเปิดผ่านเว็บแอปและผู้ดูแลตั้งค่า AI_API_KEY แล้ว ถ้าขึ้นว่าโควตาเต็มให้รอชั่วโมงถัดไป'],
                 ['ชื่อรหัส/ธีมภาษาไทยไม่สละสลวย', 'ระบบตั้งชื่อจากคำสำคัญอัตโนมัติ ให้นักวิจัยปรับถ้อยคำตามการตีความ และลองปรับความละเอียดของรหัสในเมนูตั้งค่า'],
                 ['ผู้ให้ข้อมูลถูกนับผิด', 'ตรวจรูปแบบ “ชื่อผู้พูด: ข้อความ” ให้ใช้ชื่อเดิมสม่ำเสมอ หรืออัปโหลดแยกไฟล์ต่อคน'],
-                ['เปิดโปรเจกต์บนเครื่องอื่นไม่เจอ', 'ต้องใช้ Workspace Key เดียวกัน คัดลอกจากเครื่องเดิมแล้ววางในเมนูคลาวด์'],
+                ['เปิดโปรเจกต์บนเครื่องอื่นไม่เจอ', 'ต้องใช้ Workspace Key เดียวกัน คัดลอกจากหน้าตั้งค่าของเครื่องเดิม แล้ววางในหน้าตั้งค่าของเครื่องใหม่ (ลิงก์ Vercel กับลิงก์ /exec ถือเป็นคนละเครื่อง)'],
                 ['ตัวเลขใน PRISMA Flow Diagram ไม่ตรงกับที่คาด', 'ตัวเลขคำนวณจากการสืบค้นและรายการที่เลือกขณะนั้น — “คัดออกจากการคัดกรอง” คืองานที่ยกเลิกเลือก ส่วน “คัดออกหลังอ่านฉบับเต็ม” ต้องกรอกเองและไม่เกินจำนวนงานที่ยกเลิกเลือก ใต้แผงมีสมการตรวจสอบผลรวม'],
                 ['มีระเบียนซ้ำในผลการสืบค้น', 'ระบบตรวจจากชื่อเรื่องและยกเลิกเลือกรายการซ้ำอัตโนมัติหลังสืบค้น หากเลือกกลับเข้าไปจะมีคำเตือนและปุ่ม “ยกเลิกเลือกระเบียนซ้ำ” ในแผง PRISMA'],
                 ['ทำไมผัง PRISMA มี 4 ระยะ ทั้งที่ PRISMA 2020 มี 3', 'PRISMA 2020 รวม Screening และ Eligibility ไว้ในระยะเดียว แต่งานวิจัยไทยจำนวนมากยังใช้ 4 ระยะตาม PRISMA 2009 ผังของระบบแยก 2 ขั้นให้เห็นชัด ตัวเลขใช้ได้กับทั้งสองรูปแบบ'],
@@ -3221,8 +3239,8 @@
           <div class="ml-auto flex items-center gap-1">
 
             ${cloudChipHTML()}
-            <button type="button" onclick="saveProjectAction()" class="btn btn-ghost btn-sm" title="${GAS_AVAILABLE ? 'บันทึกโปรเจกต์ลง Google Sheet' : 'บันทึกโปรเจกต์ (.json)'}">${ic('save', 'w-4 h-4')}<span class="hidden xl:inline">บันทึก</span></button>
-            <button type="button" onclick="openProjectAction()" class="btn btn-ghost btn-sm" title="${GAS_AVAILABLE ? 'เปิดโปรเจกต์จาก Google Sheet' : 'เปิดโปรเจกต์ (.json)'}">${ic('folderOpen', 'w-4 h-4')}<span class="hidden xl:inline">เปิด</span></button>
+            <button type="button" onclick="saveProjectAction()" class="btn btn-ghost btn-sm" title="${HAS_SERVER && !state.cloud.error ? 'บันทึกโปรเจกต์ลง Google Sheet' : 'บันทึกโปรเจกต์ (.json)'}">${ic('save', 'w-4 h-4')}<span class="hidden xl:inline">บันทึก</span></button>
+            <button type="button" onclick="openProjectAction()" class="btn btn-ghost btn-sm" title="${HAS_SERVER && !state.cloud.error ? 'เปิดโปรเจกต์จาก Google Sheet' : 'เปิดโปรเจกต์ (.json)'}">${ic('folderOpen', 'w-4 h-4')}<span class="hidden xl:inline">เปิด</span></button>
             <input id="local-open-input" type="file" accept=".json" class="sr-only" onchange="openProject(event)" tabindex="-1" aria-hidden="true">
             <button type="button" onclick="openThemeDialog()" class="icon-btn" aria-label="ธีมและการแสดงผล" title="ธีมและการแสดงผล">${ic(window.QTheme?.isDark() ? 'moon' : 'sun', 'w-4 h-4')}</button>
             <button type="button" onclick="openSettings()" class="icon-btn" aria-label="ตั้งค่า" title="ตั้งค่า">${ic('settings', 'w-4 h-4')}</button>
@@ -3232,15 +3250,15 @@
     }
 
     function cloudChipHTML() {
-      if (!GAS_AVAILABLE) {
+      if (!HAS_SERVER) {
         return `<span class="mr-1 hidden items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-xs text-slate-500 lg:inline-flex" title="เปิดไฟล์โดยตรง — บันทึกเป็นไฟล์ .json ในเครื่อง"><span class="h-1.5 w-1.5 rounded-full bg-slate-400"></span>โหมดออฟไลน์</span>`;
       }
       const c = state.cloud;
       const ok = !!c.info && !c.error;
-      const label = c.error ? 'เชื่อมต่อไม่ได้' : !c.info ? 'กำลังเชื่อมต่อ…' : c.projectId ? (c.projectName || c.projectId) : 'Google Sheet';
-      return `<span class="mr-1 hidden max-w-[14rem] items-center gap-1.5 rounded-full px-2.5 py-1 text-xs lg:inline-flex ${c.error ? 'bg-red-50 text-red-700' : ok ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}"
-        title="${esc(c.error || (c.info ? `เชื่อมต่อ ${c.info.sheetName} · โปรเจกต์ของคุณ ${c.info.myProjects} รายการ${c.savedAt ? ` · บันทึกล่าสุด ${c.savedAt}` : ''}` : ''))}">
-        <span class="h-1.5 w-1.5 shrink-0 rounded-full ${c.error ? 'bg-red-500' : ok ? 'bg-emerald-500' : 'bg-slate-400'}"></span><span class="truncate">${esc(label)}</span></span>`;
+      const label = c.error ? 'ออฟไลน์ · เชื่อมต่อใหม่' : !c.info ? 'กำลังเชื่อมต่อ…' : c.projectId ? (c.projectName || c.projectId) : 'ออนไลน์ · Google Sheet';
+      return `<button type="button" onclick="reconnectCloud()" class="mr-1 ${c.error ? 'inline-flex' : 'hidden lg:inline-flex'} max-w-[14rem] items-center gap-1.5 rounded-full px-2.5 py-1 text-xs ${c.error ? 'bg-red-50 text-red-700' : ok ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}"
+        aria-label="สถานะการเชื่อมต่อ: ${esc(label)}" title="${esc(c.error ? `${c.error} · วิเคราะห์ได้ตามปกติ และบันทึกเป็นไฟล์ .json ได้ · กดเพื่อเชื่อมต่อใหม่` : (c.info ? `เชื่อมต่อ ${c.info.sheetName} · โปรเจกต์ของคุณ ${c.info.myProjects} รายการ${c.savedAt ? ` · บันทึกล่าสุด ${c.savedAt}` : ''}` : ''))}">
+        <span class="h-1.5 w-1.5 shrink-0 rounded-full ${c.error ? 'bg-red-500' : ok ? 'bg-emerald-500' : 'bg-slate-400'}"></span><span class="hidden truncate sm:inline">${esc(label)}</span></button>`;
     }
 
     window.toggleSidebar = () => { state.isSidebarOpen = !state.isSidebarOpen; renderSidebar(); };
@@ -3386,7 +3404,7 @@
             <div class="card-header"><h2 id="home-steps" class="card-title">ขั้นตอนการวิเคราะห์เชิงคุณภาพ</h2><span class="text-xs text-slate-500">เสร็จ ${done} จาก ${steps.length}</span></div>${stepListHTML()}</section>
           <div class="space-y-6">${brief}
             <section class="card overflow-hidden" aria-label="เครื่องมืออื่น"><ul class="divide-y divide-slate-100">
-              ${link('folderOpen', 'เปิดโปรเจกต์เดิม', GAS_AVAILABLE ? 'จาก Google Sheet หรือไฟล์ .json' : 'จากไฟล์โปรเจกต์ .json', 'openProjectAction()')}
+              ${link('folderOpen', 'เปิดโปรเจกต์เดิม', HAS_SERVER ? 'จาก Google Sheet หรือไฟล์ .json' : 'จากไฟล์โปรเจกต์ .json', 'openProjectAction()')}
               ${link('help', 'คู่มือการใช้งาน', 'วิธีเตรียมข้อมูล ขั้นตอนวิเคราะห์ และการรายงานผล', 'toggleGuide(true)')}
             </ul></section></div>
         </div>`;
@@ -6221,7 +6239,7 @@
           if (![401, 403].includes(e.status)) break;   // คีย์ผิด/ยังไม่ยืนยันอีเมล เท่านั้นที่ลองต่อแบบไม่ใช้คีย์
         }
       }
-      if (!data && GAS_AVAILABLE && failure?.status !== 400) {
+      if (!data && HAS_SERVER && failure?.status !== 400) {
         try { data = JSON.parse(await gas('apiOpenAlex', path)); } catch (e) {
           const st = Number((String(e.message).match(/OpenAlex (\d{3})/) || [])[1]) || (/โควตา/.test(e.message) ? 429 : 0);
           if (st) failure = oaError(st);
@@ -6392,7 +6410,7 @@
         if (!r.ok) throw new Error(`ThaiJO ตอบกลับ ${r.status}`);
         data = await r.json();
       } catch (e) { failure = e; }
-      if (!data && GAS_AVAILABLE) {
+      if (!data && HAS_SERVER) {
         try { data = JSON.parse(await gas('apiThaiJO', path, JSON.stringify(body))); } catch (e) { failure = e; }
       }
       if (!data) throw new Error(String(failure?.message || '').startsWith('ThaiJO') ? failure.message : 'เชื่อมต่อ ThaiJO ไม่ได้ (ตรวจสอบอินเทอร์เน็ต)');
@@ -8667,7 +8685,7 @@ ${T.chosen.map((g, i) => `${i + 1}. ${g.name} — ที่มา: ${g.ts.map(th
     };
 
     function thPanelHTML(M) {
-      const T = thData(M), c = T.c, on = new Set(T.theories.map(t => t.id)), ai = GAS_AVAILABLE && state.aiGateway?.enabled && state.aiGateway.tasks?.includes('theorySynthesis');
+      const T = thData(M), c = T.c, on = new Set(T.theories.map(t => t.id)), ai = HAS_SERVER && state.aiGateway?.enabled && state.aiGateway.tasks?.includes('theorySynthesis');
       const open = k => (c[`open_${k}`] ? 'open' : ''), tog = k => `ontoggle="thOpen('${k}', this.open)"`;
       const field = (k, label, v, ph) => `<label class="block text-xs font-medium text-slate-700">${label}<input class="input mt-1 text-sm font-normal" value="${esc(v)}" placeholder="${ph || ''}" onchange="thSet('${k}', this.value)"></label>`;
       const theory = t => { const f = T.S.found.get(t.id)?.length; return `<label class="flex cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 hover:bg-slate-50"><input type="checkbox" class="mt-1 h-4 w-4 shrink-0 accent-indigo-600" ${on.has(t.id) ? 'checked' : ''} onchange="thPick('${t.id}', this.checked)"><span class="min-w-0 text-sm text-slate-800">${esc(t.name)}<span class="block text-xs text-slate-500">${esc(thNarr(t))}${f ? ` · พบใน ${f} เรื่อง` : ''}${t.own ? ` · เพิ่มเอง <button type="button" class="font-medium text-red-700 underline" onclick="event.preventDefault();thDelCustom('${t.id}')">ลบ</button>` : ''}</span></span></label>`; };
@@ -10666,7 +10684,7 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
             ${v ? row('Apps Script ที่เผยแพร่', `Index ${esc(v.page)} · Code ${esc(v.backend)}`) : ''}
           </dl>
           ${bad ? `<div class="alert alert-warning mt-3">${ic('alertTriangle', 'w-4 h-4 mt-0.5')}<span>${esc(S.error)}</span></div>` : ''}
-          ${old ? `<div class="alert alert-warning mt-3">${ic('alertTriangle', 'w-4 h-4 mt-0.5')}<span>เวอร์ชันไม่ตรงกัน ผู้ดูแลควรวาง Index.html และ Code.gs ชุดเดียวกัน แล้ว Deploy → Manage deployments → แก้ไข → New version (รัน checkVersion() ใน Apps Script เพื่อดูว่าติดขั้นตอนใด)</span></div>` : ''}
+          ${old ? `<div class="alert alert-warning mt-3">${ic('alertTriangle', 'w-4 h-4 mt-0.5')}<span>เวอร์ชันไม่ตรงกัน ผู้ดูแลควรอัปโหลด index.html ล่าสุดขึ้นเซิร์ฟเวอร์ และวาง Code.gs ล่าสุดแล้ว Deploy → Manage deployments → แก้ไข → New version (รัน checkVersion() ใน Apps Script เพื่อดูว่าติดขั้นตอนใด)</span></div>` : ''}
         </section>`;
     }
 
@@ -11777,7 +11795,7 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
                   <input id="set-analytics" type="checkbox" class="sr-only" ${s.analyticsOptOut ? '' : 'checked'}>
                   <span class="switch" aria-hidden="true"></span>
                 </label>` : ''}
-                ${GAS_AVAILABLE ? `
+                ${HAS_SERVER ? `
                 <div class="border-t border-slate-200 pt-5">
                   <p class="text-sm font-medium text-slate-700">Workspace Key (พื้นที่ทำงานใน Google Sheet)</p>
                   <p class="mt-1 text-xs text-slate-500">ใช้ระบุโปรเจกต์ของคุณ เก็บรักษาเป็นความลับ และนำไปวางในเบราว์เซอร์/อุปกรณ์อื่นเพื่อเปิดโปรเจกต์ชุดเดียวกัน</p>
@@ -11915,6 +11933,8 @@ ${[3, 4, 5, 6, 7, ...olIds].map(id => `<w:num w:numId="${id}"><w:abstractNumId w
         const list = c.projects;
         const body = list === null
           ? `<div class="flex items-center justify-center gap-2 py-10 text-sm text-slate-500"><span class="spinner-tiny text-indigo-600"></span>กำลังโหลดรายการจาก Google Sheet…</div>`
+          : c.listError
+            ? `<div class="py-8 text-center text-sm text-slate-600"><p>โหลดรายการโปรเจกต์ไม่สำเร็จ</p><p class="mt-1 text-xs text-slate-500">${esc(c.listError)}</p><button type="button" onclick="openProjectAction()" class="btn btn-secondary btn-sm mt-3">ลองใหม่</button></div>`
           : !list.length
             ? `<div class="py-10 text-center text-sm text-slate-500">ยังไม่มีโปรเจกต์ที่บันทึกด้วย Workspace Key นี้</div>`
             : `<ul class="-mx-5 -my-5 divide-y divide-slate-100">${list.map(p => `
